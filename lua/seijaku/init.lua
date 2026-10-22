@@ -92,6 +92,14 @@ function M.full_layout()
   return sidebar.full_layout()
 end
 
+function M.set_theme(theme)
+  return sidebar.set_theme(theme)
+end
+
+function M.toggle_theme()
+  return sidebar.toggle_theme()
+end
+
 function M.close_sidebar()
   return sidebar.close()
 end

@@ -55,10 +55,11 @@ local state = {
     preview_win = nil,
     preview_buf = nil,
     preview_note_id = nil,
-    preview_anchor_win = nil,
-    preview_width_initialized = false,
-    note_header_win = nil,
-    note_header_buf = nil,
+    preview_desired_width = nil,
+    preview_last_width = nil,
+    layout_signature = nil,
+    layout_columns = nil,
+    full_layout_active = false,
     calendar_date = nil,
     calendar_cursor = nil,
     calendar_notes_win = nil,
@@ -70,59 +71,67 @@ local state = {
   },
 }
 
+local sidebar_defaults = vim.deepcopy(state.sidebar)
+local context_defaults = vim.deepcopy(state.context)
+local sidebars_by_tab = {}
+local contexts_by_tab = {}
+
+local function new_sidebar(config)
+  local sidebar = vim.deepcopy(sidebar_defaults)
+  sidebar.mode = config.sidebar.default_mode or "all"
+  if sidebar.mode == "agenda" then
+    sidebar.mode = "calendar"
+  end
+  if sidebar.mode ~= "all" and sidebar.mode ~= "calendar" then
+    sidebar.mode = "all"
+  end
+  sidebar.all_sort = config.sidebar.default_all_sort or "updated"
+  sidebar.calendar_date = os.date("%Y-%m-%d")
+  return sidebar
+end
+
+function M.activate_tab(tab)
+  if not state.config then
+    return state.sidebar
+  end
+  tab = tab or vim.api.nvim_get_current_tabpage()
+  local sidebar = sidebars_by_tab[tab]
+  if not sidebar then
+    sidebar = new_sidebar(state.config)
+    sidebars_by_tab[tab] = sidebar
+  end
+  if not contexts_by_tab[tab] then
+    contexts_by_tab[tab] = vim.deepcopy(context_defaults)
+  end
+  state.sidebar = sidebar
+  state.context = contexts_by_tab[tab]
+  return sidebar
+end
+
+function M.prune_tabs()
+  for tab in pairs(sidebars_by_tab) do
+    if not vim.api.nvim_tabpage_is_valid(tab) then
+      sidebars_by_tab[tab] = nil
+      contexts_by_tab[tab] = nil
+    end
+  end
+end
+
 function M.setup(config)
   state.config = config
   state.vault_dir = config.vault_dir
   state.index_path = config.vault_dir .. "/index.json"
   state.root_dir = vim.fn.fnamemodify(vim.loop.cwd(), ":p"):gsub("/$", "")
-  state.sidebar.mode = config.sidebar.default_mode or "all"
-  if state.sidebar.mode == "agenda" then
-    state.sidebar.mode = "calendar"
-  end
-  if state.sidebar.mode ~= "all" and state.sidebar.mode ~= "calendar" then
-    state.sidebar.mode = "all"
-  end
-  state.sidebar.all_sort = config.sidebar.default_all_sort or "updated"
-  state.sidebar.all_tag = "all"
-  state.sidebar.all_notebook = "all"
-  state.sidebar.title_filter = ""
-  state.sidebar.search_active = false
-  state.sidebar.lines = {}
-  state.sidebar.line_items = {}
-  state.sidebar.notebook_items = {}
-  state.sidebar.tag_items = {}
-  state.sidebar.selector_width = 3
-  state.sidebar.selector_saved_winwidth = nil
-  state.sidebar.initializing = false
-  state.sidebar.preview_dismissed = false
-  state.sidebar.header_win = nil
-  state.sidebar.header_buf = nil
-  state.sidebar.notebook_win = nil
-  state.sidebar.notebook_buf = nil
-  state.sidebar.tag_win = nil
-  state.sidebar.tag_buf = nil
-  state.sidebar.note_bufs = {}
-  state.sidebar.source_win = nil
-  state.sidebar.preview_win = nil
-  state.sidebar.preview_buf = nil
-  state.sidebar.preview_note_id = nil
-  state.sidebar.preview_anchor_win = nil
-  state.sidebar.preview_width_initialized = false
-  state.sidebar.note_header_win = nil
-  state.sidebar.note_header_buf = nil
-  state.sidebar.calendar_date = os.date("%Y-%m-%d")
-  state.sidebar.calendar_cursor = nil
-  state.sidebar.calendar_notes_win = nil
-  state.sidebar.calendar_notes_buf = nil
-  state.sidebar.calendar_notes_lines = {}
-  state.sidebar.calendar_notes_items = {}
-  state.sidebar.calendar_day_input = ""
-  state.sidebar.closing = false
-  state.context.last = nil
-  state.context.association = nil
+  sidebars_by_tab = {}
+  contexts_by_tab = {}
+  state.sidebar = nil
+  M.activate_tab()
 end
 
 function M.get()
+  if not vim.in_fast_event() then
+    M.activate_tab()
+  end
   return state
 end
 

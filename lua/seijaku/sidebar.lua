@@ -12,7 +12,7 @@ local target_status = require("seijaku.target_status")
 
 local refresh_timer = nil
 local calendar_day_timer = nil
-local layout_rebalance_timer = nil
+local layout_rebalance_pending = {}
 local stop_calendar_day_timer
 local apply_calendar_day_input
 local append_note_card
@@ -66,6 +66,21 @@ local palettes = {
 	},
 }
 
+local theme_colors = {
+	dark = {
+		divider = "#2b2d31",
+		selector_all = "#a8a8a8",
+		target = "#d47761",
+		selector_selected_bg = "#57724e",
+	},
+	light = {
+		divider = "#e2e0dc",
+		selector_all = "#747474",
+		target = "#9f503b",
+		selector_selected_bg = "#4f714a",
+	},
+}
+
 local card_role_groups = {
 	title = "SeijakuNote",
 	meta = "SeijakuMuted",
@@ -78,6 +93,15 @@ local pin_icon = " "
 
 local function sidebar_state()
 	return state_mod.get().sidebar
+end
+
+local function schedule_in_current_tab(callback)
+	local tab = vim.api.nvim_get_current_tabpage()
+	vim.schedule(function()
+		if vim.api.nvim_get_current_tabpage() == tab then
+			callback()
+		end
+	end)
 end
 
 local is_valid_win = layout.is_valid_win
@@ -281,23 +305,29 @@ function M.define_highlights()
 	notebook_hl_cache = {}
 	tag_hl_cache = {}
 	local appearance = (state_mod.get().config or {}).appearance or {}
+	local theme = (appearance.theme == "light" or appearance.theme == "dark")
+		and appearance.theme or vim.o.background
+	if theme ~= "light" then
+		theme = "dark"
+	end
 	local preset = appearance.palette or "auto"
 	if preset == "auto" then
-		preset = vim.o.background == "light" and "muted" or "vivid"
+		preset = theme == "light" and "muted" or "vivid"
 	end
 	local palette = vim.deepcopy(palettes[preset] or palettes.vivid)
 	palette = vim.tbl_extend("force", palette, appearance.colors or {})
+	local neutral = vim.tbl_extend("force", theme_colors[theme], appearance.colors or {})
 	vim.api.nvim_set_hl(0, "SeijakuHeader", { bold = false })
 	vim.api.nvim_set_hl(0, "SeijakuHeaderState", { fg = palette.active, ctermfg = palette.active_cterm, bold = true })
 	vim.api.nvim_set_hl(0, "SeijakuBrand", { link = "Normal" })
 	vim.api.nvim_set_hl(0, "SeijakuModeActive", { fg = palette.active, ctermfg = palette.active_cterm, bold = true })
 	vim.api.nvim_set_hl(0, "SeijakuMuted", { fg = palette.subtle, ctermfg = palette.subtle_cterm, italic = false })
-	vim.api.nvim_set_hl(0, "SeijakuSelectorAll", { fg = "#a8a8a8", ctermfg = 248, bold = false })
-	vim.api.nvim_set_hl(0, "SeijakuDivider", { fg = "#2b2d31", ctermfg = 236, blend = 85, nocombine = true })
+	vim.api.nvim_set_hl(0, "SeijakuSelectorAll", { fg = neutral.selector_all, bold = false })
+	vim.api.nvim_set_hl(0, "SeijakuDivider", { fg = neutral.divider, blend = 85 })
 	vim.api.nvim_set_hl(0, "SeijakuSubheader", { link = "SeijakuMuted" })
 	vim.api.nvim_set_hl(0, "SeijakuHelp", { link = "SeijakuMuted" })
 	vim.api.nvim_set_hl(0, "SeijakuSection", { link = "Title" })
-	vim.api.nvim_set_hl(0, "SeijakuTarget", { fg = "#d47761", ctermfg = 173 })
+	vim.api.nvim_set_hl(0, "SeijakuTarget", { fg = neutral.target })
 	vim.api.nvim_set_hl(0, "SeijakuMissingTarget", { link = "DiagnosticWarn" })
 	vim.api.nvim_set_hl(0, "SeijakuNote", { link = "Normal" })
 	vim.api.nvim_set_hl(0, "SeijakuCalendarMonth", { fg = palette.brand, ctermfg = palette.brand_cterm })
@@ -314,7 +344,7 @@ function M.define_highlights()
 	)
 	vim.api.nvim_set_hl(0, "SeijakuSelectorSelected", {
 		fg = "#ffffff",
-		bg = palette.brand,
+		bg = neutral.selector_selected_bg,
 		bold = true,
 	})
 	vim.api.nvim_set_hl(0, "SeijakuSelectorAllSelected", {
@@ -338,6 +368,27 @@ function M.define_highlights()
 	vim.api.nvim_set_hl(0, "SeijakuPickerCursor", { bg = "NONE", bold = true })
 	notes.define_tag_highlights()
 	highlights_defined = true
+end
+
+function M.set_theme(theme)
+	if theme ~= "auto" and theme ~= "light" and theme ~= "dark" then
+		vim.notify("seijaku: theme must be auto, light or dark", vim.log.levels.ERROR)
+		return false
+	end
+	local config = state_mod.get().config
+	config.appearance = config.appearance or {}
+	config.appearance.theme = theme
+	M.define_highlights()
+	if sidebar_state().open then
+		M.refresh()
+	end
+	return true
+end
+
+function M.toggle_theme()
+	local appearance = state_mod.get().config.appearance or {}
+	local current = appearance.theme == "auto" and vim.o.background or appearance.theme
+	return M.set_theme(current == "light" and "dark" or "light")
 end
 
 local function apply_highlights(buf, lines, line_items)
@@ -802,35 +853,22 @@ local function clear_preview_state(sidebar, dismissed)
 	sidebar.preview_win = nil
 	sidebar.preview_buf = nil
 	sidebar.preview_note_id = nil
-	sidebar.preview_anchor_win = nil
-	sidebar.note_header_win = nil
-	sidebar.note_header_buf = nil
-	sidebar.preview_width_initialized = false
+	sidebar.preview_last_width = nil
 	if dismissed ~= nil then
 		sidebar.preview_dismissed = dismissed
 	end
 end
 
 local function close_preview_pair(sidebar, dismissed)
-	local header_buf = sidebar.note_header_buf
 	local current_win = vim.api.nvim_get_current_win()
-	if
-		(current_win == sidebar.note_header_win or current_win == sidebar.preview_win)
-		and is_valid_win(sidebar.win)
-	then
+	if current_win == sidebar.preview_win and is_valid_win(sidebar.win) then
 		vim.api.nvim_set_current_win(sidebar.win)
 	end
 
-	if is_valid_win(sidebar.note_header_win) then
-		pcall(vim.api.nvim_win_close, sidebar.note_header_win, true)
-	end
 	if is_valid_win(sidebar.preview_win) then
 		pcall(vim.api.nvim_win_close, sidebar.preview_win, true)
 	end
 	clear_preview_state(sidebar, dismissed)
-	if is_valid_buf(header_buf) then
-		pcall(vim.api.nvim_buf_delete, header_buf, { force = true })
-	end
 end
 
 local function close_preview_window()
@@ -839,10 +877,12 @@ end
 
 local function rebalance_normal_layout()
 	local sidebar = sidebar_state()
+	sidebar.preview_desired_width = sidebar.preview_desired_width or preferred_preview_width()
 	layout.rebalance_sidebar(
 		sidebar,
 		preferred_sidebar_width(),
-		preferred_preview_width()
+		sidebar.preview_desired_width,
+		{ position = state_mod.get().config.sidebar.position or "right" }
 	)
 end
 
@@ -866,32 +906,70 @@ local function rebalance_full_layout()
 	layout.rebalance_sidebar(sidebar_state(), preferred_sidebar_width(), nil, { full = true })
 end
 
+local function rebalance_current_layout()
+	if sidebar_state().initializing then
+		return
+	end
+	if sidebar_state().full_layout_active then
+		rebalance_full_layout()
+	else
+		rebalance_normal_layout()
+	end
+end
+
 local function schedule_layout_rebalance()
 	if sidebar_state().initializing then
 		return
 	end
-	if layout_rebalance_timer then
-		layout_rebalance_timer:stop()
-		layout_rebalance_timer:close()
+	local tab = vim.api.nvim_get_current_tabpage()
+	if layout_rebalance_pending[tab] then
+		return
 	end
-	local timer = vim.loop.new_timer()
-	layout_rebalance_timer = timer
-	timer:start(20, 0, vim.schedule_wrap(function()
-		if layout_rebalance_timer == timer then
-			layout_rebalance_timer = nil
-		end
-		if not timer:is_closing() then
-			timer:stop()
-			timer:close()
+	layout_rebalance_pending[tab] = true
+	vim.schedule(function()
+		layout_rebalance_pending[tab] = nil
+		if vim.api.nvim_get_current_tabpage() ~= tab then
+			return
 		end
 		local sidebar = sidebar_state()
-		if sidebar.open and not sidebar.closing and not sidebar.full_layout_active and not sidebar.initializing then
-			rebalance_normal_layout()
+		if sidebar.open and not sidebar.closing and not sidebar.initializing and layout.owns_current_tab(sidebar) then
+			if sidebar.full_layout_active and #layout.external_windows(sidebar) > 0 then
+				sidebar.full_layout_active = false
+			end
+			if sidebar.full_layout_active then
+				rebalance_full_layout()
+			else
+				rebalance_normal_layout()
+			end
 		end
-	end))
+	end)
 end
 
 M.schedule_layout_rebalance = schedule_layout_rebalance
+
+function M.on_layout_resized()
+	local sidebar = sidebar_state()
+	if not sidebar.open or sidebar.closing or sidebar.initializing or not layout.owns_current_tab(sidebar) then
+		return
+	end
+	if sidebar.full_layout_active and #layout.external_windows(sidebar) > 0 then
+		sidebar.full_layout_active = false
+	end
+	if is_valid_win(sidebar.preview_win)
+		and not sidebar.full_layout_active
+		and #layout.external_windows(sidebar) > 0 then
+		local width = vim.api.nvim_win_get_width(sidebar.preview_win)
+		-- A width-only change is a user resize. New/closed splits and terminal
+		-- resizes must not overwrite the user's preferred preview width.
+		if sidebar.layout_signature == layout.window_signature()
+			and sidebar.layout_columns == vim.o.columns
+			and sidebar.preview_last_width ~= nil
+			and width ~= sidebar.preview_last_width then
+			sidebar.preview_desired_width = width
+		end
+	end
+	schedule_layout_rebalance()
+end
 
 local function adjacent_external_window(sidebar, reference_win, side)
 	if not is_valid_win(reference_win) then
@@ -924,8 +1002,8 @@ function M.reconcile_note_windows()
 
 	-- The list and selector panes are the Seijaku shell. If one is closed by
 	-- the user, tear down the complete workspace rather than leaving a partial
-	-- sidebar with a still-open preview. The note preview/header pair below is
-	-- intentionally handled separately and keeps the sidebar alive.
+	-- sidebar with a still-open preview. The preview below is handled
+	-- separately and keeps the sidebar alive.
 	for _, win in ipairs({ sidebar.win, sidebar.notebook_win, sidebar.tag_win }) do
 		if win and not is_valid_win(win) then
 			M.close()
@@ -933,10 +1011,7 @@ function M.reconcile_note_windows()
 		end
 	end
 
-	local has_preview_state = sidebar.preview_win
-		or sidebar.preview_buf
-		or sidebar.note_header_win
-		or sidebar.note_header_buf
+	local has_preview_state = sidebar.preview_win or sidebar.preview_buf
 	if not has_preview_state then
 		return
 	end
@@ -944,17 +1019,13 @@ function M.reconcile_note_windows()
 	local preview_alive = is_valid_win(sidebar.preview_win)
 		and is_valid_buf(sidebar.preview_buf)
 		and vim.api.nvim_win_get_buf(sidebar.preview_win) == sidebar.preview_buf
-	local header_alive = is_valid_win(sidebar.note_header_win)
-		and is_valid_buf(sidebar.note_header_buf)
-		and vim.api.nvim_win_get_buf(sidebar.note_header_win) == sidebar.note_header_buf
-	if preview_alive and header_alive then
+	if preview_alive then
 		return
 	end
 
-	-- Header and Markdown preview form one component. If either side is closed,
-	-- deleted or replaced, remove the other side as well.
+	-- A dismissed or replaced preview leaves the sidebar available.
 	close_preview_pair(sidebar, true)
-	rebalance_normal_layout()
+	rebalance_current_layout()
 	schedule_layout_rebalance()
 end
 
@@ -981,7 +1052,7 @@ function M.redirect_calendar_entry(from_win, entered_win)
 		return false
 	end
 
-	vim.schedule(function()
+	schedule_in_current_tab(function()
 		local current = sidebar_state()
 		if
 			current.open
@@ -1009,7 +1080,7 @@ function M.redirect_sidebar_entry(from_win, entered_win)
 		-- 'winwidth' is applied to the focused window even when winfixwidth is
 		-- set. Lower it only while a compact selector owns focus.
 		vim.o.winwidth = 1
-		rebalance_normal_layout()
+		rebalance_current_layout()
 	else
 		if sidebar.selector_saved_winwidth ~= nil then
 			local saved = sidebar.selector_saved_winwidth
@@ -1042,7 +1113,7 @@ function M.redirect_sidebar_entry(from_win, entered_win)
 			end
 		end
 	end
-	vim.schedule(function()
+	schedule_in_current_tab(function()
 		if sidebar.open and is_valid_win(destination) and vim.api.nvim_get_current_win() == entered_win then
 			vim.api.nvim_set_current_win(destination)
 		end
@@ -1228,7 +1299,7 @@ function M.set_mode(mode)
 
 	M.refresh()
 	M.sync_mode_preview(true)
-	rebalance_normal_layout()
+	rebalance_current_layout()
 	reset_panel_views()
 	return true
 end
@@ -1532,7 +1603,8 @@ local function render_selector_panels()
 	return width_changed
 end
 
-function M.refresh()
+function M.refresh(opts)
+	opts = opts or {}
 	local sidebar = sidebar_state()
 
 	if not sidebar.open or not is_valid_buf(sidebar.buf) then
@@ -1540,10 +1612,12 @@ function M.refresh()
 	end
 
 	local lines, line_items
-	local selected_note_id = nil
+	local selected_note_id = opts.select_note_id
 	if sidebar.mode == "all" then
-		local selected = selected_item()
-		selected_note_id = selected and selected.kind == "note" and selected.note_id or nil
+		if not selected_note_id then
+			local selected = selected_item()
+			selected_note_id = selected and selected.kind == "note" and selected.note_id or nil
+		end
 	end
 
 	if sidebar.mode == "calendar" then
@@ -1583,7 +1657,7 @@ function M.refresh()
 	if sidebar.mode == "calendar" and is_valid_buf(sidebar.calendar_notes_buf) then
 		local selected = selected_calendar_note_item()
 		local selected_kind = selected and selected.kind or nil
-		local selected_id = selected_kind == "note" and selected.note_id or nil
+		local selected_id = selected_note_id or (selected_kind == "note" and selected.note_id or nil)
 		local note_lines, note_items = M.render_calendar_notes()
 		sidebar.calendar_notes_lines = note_lines
 		sidebar.calendar_notes_items = note_items
@@ -1597,7 +1671,7 @@ function M.refresh()
 			local selected_line = nil
 			for line, item in ipairs(note_items) do
 				local item_id = item.kind == "note" and item.note_id or nil
-				if item.kind == selected_kind and item_id == selected_id then
+				if item.kind == "note" and item_id == selected_id then
 					selected_line = line
 					break
 				end
@@ -1625,19 +1699,28 @@ function M.refresh()
 		M.sync_calendar_preview()
 	end
 	update_visible_card_selection()
-	-- The preview context strip is a separate immutable buffer, so refresh it
-	-- independently when an attribute changes without switching notes.
+	-- Refresh the preview winbar when attributes change without switching notes.
 	if is_valid_win(sidebar.preview_win) then
 		M.open_preview(sidebar.preview_note_id)
 	end
 	if selector_width_changed and not sidebar.initializing then
-		rebalance_normal_layout()
+		rebalance_current_layout()
 	end
+end
+
+function M.show_created_note(note_id)
+	local sidebar = sidebar_state()
+	if not sidebar.open or not is_valid_win(sidebar.win) then
+		return false
+	end
+	M.refresh({ select_note_id = note_id })
+	return M.open_preview(note_id, { focus = true, reopen = true })
 end
 
 function M.schedule_refresh()
 	local state = state_mod.get()
 	local delay = state.config.sidebar.debounce_ms or 150
+	local tab = vim.api.nvim_get_current_tabpage()
 
 	if refresh_timer then
 		refresh_timer:stop()
@@ -1661,18 +1744,20 @@ function M.schedule_refresh()
 			if not timer:is_closing() then
 				timer:close()
 			end
-			M.refresh()
+			if vim.api.nvim_get_current_tabpage() == tab then
+				M.refresh()
+			end
 		end)
 	)
 end
 
-function M.open()
+function M.open(opts)
+	opts = opts or {}
 	local state = state_mod.get()
 	local sidebar = state.sidebar
 
 	if is_valid_win(sidebar.win) then
 		sidebar.open = true
-		sidebar.full_layout_active = false
 		focus_sidebar_tab(sidebar, sidebar.win)
 		M.refresh()
 		return
@@ -1683,6 +1768,7 @@ function M.open()
 	sidebar.preview_dismissed = false
 	sidebar.initializing = true
 	context.get_current()
+	local source_winfixwidth = vim.wo[current_win].winfixwidth
 	vim.wo[current_win].winfixwidth = false
 
 	if not is_valid_buf(sidebar.buf) then
@@ -1699,7 +1785,7 @@ function M.open()
 
 	sidebar.win = vim.api.nvim_get_current_win()
 	sidebar.open = true
-	sidebar.full_layout_active = false
+	sidebar.full_layout_active = opts.full == true
 
 	vim.api.nvim_win_set_buf(sidebar.win, sidebar.buf)
 	vim.api.nvim_win_set_width(sidebar.win, preferred_sidebar_width())
@@ -1722,9 +1808,16 @@ function M.open()
 			break
 		end
 	end
-	rebalance_normal_layout()
+	if not opts.full then
+		rebalance_normal_layout()
+	end
+	if is_valid_win(current_win) then
+		vim.wo[current_win].winfixwidth = source_winfixwidth
+	end
 	sidebar.initializing = false
-	redraw_dashboard(sidebar.preview_anchor_win)
+	if not opts.full then
+		redraw_dashboard(current_win)
+	end
 
 	if sidebar.mode == "calendar" and is_valid_win(sidebar.calendar_notes_win) then
 		vim.api.nvim_set_current_win(sidebar.calendar_notes_win)
@@ -1736,40 +1829,28 @@ end
 function M.full_layout()
 	local sidebar = sidebar_state()
 	if not sidebar.open or not is_valid_win(sidebar.win) then
-		M.open()
+		M.open({ full = true })
 		sidebar = sidebar_state()
 	end
 	focus_sidebar_tab(sidebar, is_valid_win(sidebar.preview_win) and sidebar.preview_win or sidebar.win)
 
+	sidebar.initializing = true
+	sidebar.full_layout_active = true
 	if sidebar.mode ~= "all" then
 		M.set_mode("all")
 		sidebar = sidebar_state()
 	end
-	sidebar.full_layout_active = true
-	rebalance_full_layout()
+	if not is_valid_win(sidebar.preview_win) then
+		M.open_preview(nil, { reopen = true })
+	end
 	if is_valid_win(sidebar.preview_win) then
 		vim.api.nvim_set_current_win(sidebar.preview_win)
 	else
 		vim.api.nvim_set_current_win(sidebar.win)
 	end
 
-	local managed_buffers = {}
-	for _, buf in ipairs({
-		sidebar.buf,
-		sidebar.header_buf,
-		sidebar.notebook_buf,
-		sidebar.tag_buf,
-		sidebar.note_header_buf,
-		sidebar.preview_buf,
-		sidebar.calendar_notes_buf,
-	}) do
-		if is_valid_buf(buf) then
-			managed_buffers[buf] = true
-		end
-	end
-
 	-- Closing a split can run user autocmds that create or rearrange windows.
-	-- Re-evaluate the tab a few times so Full cannot leave a residual host pane.
+	-- Re-evaluate the current tab so Full cannot leave a residual host pane.
 	for _ = 1, 4 do
 		local managed = layout.managed_windows(sidebar)
 		local external = {}
@@ -1785,58 +1866,18 @@ function M.full_layout()
 			if is_valid_win(win) then
 				local ok, err = pcall(vim.api.nvim_win_close, win, true)
 				if not ok then
+					sidebar.initializing = false
 					vim.notify("seijaku: cannot close another window: " .. tostring(err), vim.log.levels.WARN)
 					return false
 				end
 			end
 		end
 	end
-	-- Full mode is a fresh Seijaku workspace, rather than merely a different
-	-- window arrangement. Remove prior, unmodified listed buffers as well.
-	-- Modified buffers are intentionally retained in memory to avoid data loss.
-	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-		if
-			vim.api.nvim_buf_is_valid(buf)
-			and vim.bo[buf].buflisted
-			and not vim.bo[buf].modified
-			and not managed_buffers[buf]
-		then
-			pcall(vim.api.nvim_buf_delete, buf, { force = false })
-		end
-	end
-	sidebar.note_bufs = {}
-	if is_valid_buf(sidebar.preview_buf) then
-		sidebar.note_bufs[sidebar.preview_buf] = true
-	end
-
+	-- Full owns only its windows; unrelated buffers remain available in other
+	-- tabs and in the buffer list.
 	sidebar.source_win = nil
+	sidebar.initializing = false
 	rebalance_full_layout()
-	-- WinClosed handlers run on the next loop. Audit once after them so a
-	-- scratch/host window recreated by an autocmd cannot survive Full mode.
-	vim.schedule(function()
-		local current = sidebar_state()
-		if not current.open then
-			return
-		end
-		local current_managed = layout.managed_windows(current)
-		if is_valid_win(current.preview_win) then
-			vim.api.nvim_set_current_win(current.preview_win)
-		elseif is_valid_win(current.win) then
-			vim.api.nvim_set_current_win(current.win)
-		else
-			return
-		end
-		for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-			if
-				is_valid_win(win)
-				and vim.api.nvim_win_get_config(win).relative == ""
-				and not current_managed[win]
-			then
-				pcall(vim.api.nvim_win_close, win, true)
-			end
-		end
-		rebalance_full_layout()
-	end)
 	return true
 end
 
@@ -1898,6 +1939,10 @@ function M.close()
 	sidebar.win = nil
 	sidebar.source_win = nil
 	sidebar.preview_dismissed = false
+	sidebar.preview_desired_width = nil
+	sidebar.preview_last_width = nil
+	sidebar.layout_signature = nil
+	sidebar.layout_columns = nil
 	sidebar.closing = false
 end
 
@@ -1929,7 +1974,7 @@ end
 
 local function render_note_header(note_id)
 	local sidebar = sidebar_state()
-	if not is_valid_buf(sidebar.note_header_buf) then
+	if not is_valid_win(sidebar.preview_win) then
 		return
 	end
 	local note = note_id and index.get_note(note_id) or nil
@@ -1956,48 +2001,13 @@ local function render_note_header(note_id)
 		end
 	end
 
-	local text, offset = "", 0
+	local winbar = " "
 	for _, chunk in ipairs(chunks) do
-		text = text .. chunk[1]
+		local group = chunk[2] == "Normal" and "WinBar" or chunk[2]
+		local label = chunk[1]:gsub("[\r\n]", " "):gsub("%%", "%%%%")
+		winbar = winbar .. "%#" .. group .. "#" .. label
 	end
-	with_modifiable(sidebar.note_header_buf, function()
-		vim.api.nvim_buf_set_lines(sidebar.note_header_buf, 0, -1, false, { text })
-		vim.api.nvim_buf_clear_namespace(sidebar.note_header_buf, highlight_ns, 0, -1)
-		for _, chunk in ipairs(chunks) do
-			vim.api.nvim_buf_set_extmark(sidebar.note_header_buf, highlight_ns, 0, offset, {
-				end_col = offset + #chunk[1],
-				hl_group = chunk[2],
-				hl_mode = "combine",
-			})
-			offset = offset + #chunk[1]
-		end
-	end)
-end
-
-local function ensure_note_header_window(sidebar)
-	if not is_valid_win(sidebar.preview_win) then
-		return
-	end
-	if not is_valid_buf(sidebar.note_header_buf) then
-		sidebar.note_header_buf = vim.api.nvim_create_buf(false, true)
-		set_sidebar_options(sidebar.note_header_buf)
-	end
-	if not is_valid_win(sidebar.note_header_win) then
-		local current = vim.api.nvim_get_current_win()
-		vim.api.nvim_set_current_win(sidebar.preview_win)
-		vim.cmd("aboveleft split")
-		sidebar.note_header_win = vim.api.nvim_get_current_win()
-		vim.api.nvim_win_set_buf(sidebar.note_header_win, sidebar.note_header_buf)
-		panel_options(sidebar.note_header_win)
-		vim.api.nvim_win_set_height(sidebar.note_header_win, 1)
-		vim.wo[sidebar.note_header_win].winfixheight = true
-		-- Splitting the header changes the preview column geometry. Apply the
-		-- configured initial width once more after the complete pair exists.
-		sidebar.preview_width_initialized = false
-		if is_valid_win(current) then
-			vim.api.nvim_set_current_win(current)
-		end
-	end
+	vim.wo[sidebar.preview_win].winbar = winbar .. "%*"
 end
 
 function M.open_preview(note_id, opts)
@@ -2025,29 +2035,29 @@ function M.open_preview(note_id, opts)
 		local external_side = position == "left" and "right" or "left"
 		local anchor = adjacent_external_window(sidebar, sidebar.win, external_side)
 		if is_valid_win(anchor) then
-			sidebar.preview_anchor_win = anchor
 			vim.api.nvim_set_current_win(anchor)
 			vim.cmd(position == "left" and "leftabove vsplit" or "rightbelow vsplit")
 		else
-			sidebar.preview_anchor_win = nil
-			-- With only the sidebar left, split it and lift the preview out of the
-			-- sidebar's internal header/list tree into a full-height column.
+			-- With only the sidebar left, split the list and move the new
+			-- preview into its own full-height column.
 			vim.api.nvim_set_current_win(sidebar.win)
 			vim.cmd(position == "left" and "rightbelow vsplit" or "leftabove vsplit")
 			vim.cmd(position == "left" and "wincmd L" or "wincmd H")
 		end
 		sidebar.preview_win = vim.api.nvim_get_current_win()
 		created_preview = true
-		sidebar.preview_width_initialized = false
+		sidebar.preview_desired_width = sidebar.preview_desired_width or preferred_preview_width()
 		vim.wo[sidebar.preview_win].winfixwidth = false
 		set_preview_placeholder(sidebar, "Select a note")
 		sidebar.preview_dismissed = false
 	end
-	ensure_note_header_window(sidebar)
-	if created_preview and not sidebar.initializing then
-		-- The full preview pair now exists, so one layout pass is enough.
-		rebalance_normal_layout()
-		redraw_dashboard(sidebar.preview_anchor_win)
+	if created_preview then
+		render_note_header(nil)
+	end
+	local function finish_layout()
+		if created_preview and not sidebar.initializing then
+			rebalance_current_layout()
+		end
 	end
 
 	local note = note_id and index.get_note(note_id) or nil
@@ -2061,6 +2071,7 @@ function M.open_preview(note_id, opts)
 			elseif is_valid_win(return_win) then
 				vim.api.nvim_set_current_win(return_win)
 			end
+			finish_layout()
 			return false
 		end
 		local buf = vim.fn.bufadd(abs_path)
@@ -2068,6 +2079,12 @@ function M.open_preview(note_id, opts)
 		if not loaded then
 			set_preview_placeholder(sidebar, "Unable to load note")
 			render_note_header(nil)
+			if opts.focus then
+				vim.api.nvim_set_current_win(sidebar.preview_win)
+			elseif is_valid_win(return_win) then
+				vim.api.nvim_set_current_win(return_win)
+			end
+			finish_layout()
 			return false
 		end
 		notes.clean_legacy_metadata(note, buf)
@@ -2085,6 +2102,7 @@ function M.open_preview(note_id, opts)
 	elseif is_valid_win(return_win) then
 		vim.api.nvim_set_current_win(return_win)
 	end
+	finish_layout()
 	return true
 end
 
@@ -2172,17 +2190,34 @@ function M.preview_selected()
 	M.open_preview(item.note_id)
 end
 
+local function empty_workspace()
+	local wins = layout.normal_windows()
+	if #wins ~= 1 then
+		return false
+	end
+	local buf = vim.api.nvim_win_get_buf(wins[1])
+	if vim.bo[buf].modified then
+		return false
+	end
+	if vim.bo[buf].filetype == "alpha" then
+		return true
+	end
+	return vim.bo[buf].buftype == ""
+		and vim.api.nvim_buf_get_name(buf) == ""
+		and vim.api.nvim_buf_line_count(buf) == 1
+		and vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] == ""
+end
+
 function M.toggle()
 	local sidebar = sidebar_state()
+	local use_full = empty_workspace()
 
 	if sidebar.open and is_valid_win(sidebar.win) then
-		local owner_tab = sidebar_tabpage(sidebar)
-		if owner_tab and owner_tab ~= vim.api.nvim_get_current_tabpage() then
-			focus_sidebar_tab(sidebar, sidebar.win)
-		else
-			M.close()
-		end
+		M.close()
 	else
+		if use_full then
+			return M.full_layout()
+		end
 		M.open()
 	end
 end
@@ -2660,6 +2695,7 @@ local function open_path_in_oil(target_path)
 	end
 	-- Only restore the fixed sidebar shell. Oil and the Markdown preview remain
 	-- ordinary flexible panes, so Neovim can distribute the remaining space.
+	sidebar.full_layout_active = false
 	rebalance_normal_layout()
 	return true
 end
@@ -2913,12 +2949,15 @@ function M.calendar_day_digit(digit)
 
 	M.refresh()
 	local uv = vim.uv or vim.loop
+	local tab = vim.api.nvim_get_current_tabpage()
 	calendar_day_timer = uv.new_timer()
 	calendar_day_timer:start(
 		600,
 		0,
 		vim.schedule_wrap(function()
-			apply_calendar_day_input()
+			if vim.api.nvim_get_current_tabpage() == tab then
+				apply_calendar_day_input()
+			end
 		end)
 	)
 end
@@ -2993,9 +3032,9 @@ local function move_list_selection(win, items, direction)
 	vim.api.nvim_win_set_cursor(win, { current, 0 })
 	update_visible_card_selection()
 	if sidebar_state().mode == "calendar" then
-		vim.schedule(M.preview_calendar_note_selected)
+		schedule_in_current_tab(M.preview_calendar_note_selected)
 	else
-		vim.schedule(M.preview_selected)
+		schedule_in_current_tab(M.preview_selected)
 	end
 end
 
@@ -3209,7 +3248,7 @@ function M.setup_calendar_notes_mappings(buf)
 		buffer = buf,
 		callback = function()
 			update_visible_card_selection()
-			vim.schedule(M.preview_calendar_note_selected)
+			schedule_in_current_tab(M.preview_calendar_note_selected)
 		end,
 	})
 end
@@ -3334,7 +3373,7 @@ function M.setup_mappings(buf)
 		buffer = buf,
 		callback = function()
 			update_visible_card_selection()
-			vim.schedule(M.preview_selected)
+			schedule_in_current_tab(M.preview_selected)
 		end,
 	})
 end

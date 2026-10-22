@@ -13,6 +13,14 @@ function M.setup()
     require("seijaku").full_layout()
   end, {})
 
+  vim.api.nvim_create_user_command("SeijakuTheme", function(args)
+    require("seijaku").set_theme(args.args)
+  end, { nargs = 1, complete = function() return { "auto", "light", "dark" } end })
+
+  vim.api.nvim_create_user_command("SeijakuThemeToggle", function()
+    require("seijaku").toggle_theme()
+  end, {})
+
   vim.api.nvim_create_user_command("SeijakuCloseSidebar", function()
     require("seijaku").close_sidebar()
   end, {})

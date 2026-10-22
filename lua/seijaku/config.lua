@@ -21,6 +21,7 @@ local defaults = {
   },
 
   appearance = {
+    theme = "auto",
     palette = "auto",
     colors = {},
   },

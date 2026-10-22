@@ -5,7 +5,7 @@
 Seijaku is a local, keyboard-first notebook built from ordinary Markdown,
 native Neovim windows and one small JSON index.
 
-![Seijaku](./plugin/img_1.png)
+![Seijaku](./plugin/img_3.png)
 
 ## ◆ Highlights
 
@@ -37,6 +37,7 @@ return {
         default_mode = "all",
         default_all_sort = "updated",
       },
+      appearance = { theme = "auto", palette = "auto" },
     },
   },
 }
@@ -69,6 +70,8 @@ return {
 
 Notes are plain Markdown. Metadata lives in `index.json`; the document body
 stays yours.
+If a new note has a notebook but no explicit target, it inherits that
+notebook's working directory as its target. An explicit note target wins.
 
 ### Path picker
 
@@ -85,7 +88,10 @@ The same picker is used for note targets and notebook working directories.
 
 ## ⌁ Sidebar
 
-Open with `<A-o>` or `:SeijakuToggle`.
+Open with `<A-o>` or `:SeijakuToggle`. In a tab containing only an empty buffer
+(or Alpha), this opens the full layout; with actual work open, it adds the
+sidebar and preview alongside it. Each tab can keep its own Seijaku workspace;
+notes and the vault index remain shared.
 
 | Key                 | Action                              |
 | ------------------- | ----------------------------------- |
@@ -117,11 +123,22 @@ tag's icon. In the tag selector panel, `r` edits a tag's name, icon and colour;
 
 `preview_width` sets the preview's opening width in the normal layout. It accepts
 columns or a fraction of the editor width (`0.2` = 20%). The preview remains
-resizable afterwards; the note list and selector column stay fixed.
+resizable afterwards; its last manually chosen width returns when space becomes
+available again. The note list and selector column stay fixed.
 
 The sidebar renders compact cards with title, creation date, notebook, tags and
-targets. The preview and its header are one component: closing either closes
-both. Unsaved Markdown buffers are kept safely hidden.
+targets. The selection stays inside the card; divider lines remain neutral.
+Pin, notebook and tags appear in the preview's non-focusable winbar.
+Closing the preview leaves the sidebar open; selecting a note reopens it.
+Unsaved Markdown buffers are kept safely hidden.
+
+`:SeijakuFull` closes other windows in the current tab but leaves their buffers
+available; the preview fills the space beside the fixed sidebar.
+
+`appearance.theme` accepts `auto`, `light` or `dark`. `auto` follows Neovim's
+`background`; the setting changes Seijaku's own colours, including dividers.
+Use `:SeijakuThemeToggle` or `:SeijakuTheme light|dark|auto` to switch during a
+session. Set the option in your config to keep a choice across restarts.
 
 ## ⌘ Calendar
 
@@ -142,6 +159,8 @@ date; otherwise they appear on their creation date.
 ```text
 :SeijakuToggle
 :SeijakuFull
+:SeijakuTheme {auto|light|dark}
+:SeijakuThemeToggle
 :SeijakuOpenSidebar
 :SeijakuCloseSidebar
 :SeijakuModeAll

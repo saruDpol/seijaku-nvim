@@ -11,6 +11,16 @@ function M.setup()
     callback = sidebar.define_highlights,
   })
 
+  vim.api.nvim_create_autocmd("OptionSet", {
+    group = group,
+    pattern = "background",
+    callback = function()
+      if (require("seijaku.state").get().config.appearance or {}).theme == "auto" then
+        sidebar.define_highlights()
+      end
+    end,
+  })
+
   vim.api.nvim_create_autocmd("WinEnter", {
     group = group,
     callback = function()
@@ -25,8 +35,53 @@ function M.setup()
     group = group,
     callback = function()
       if require("seijaku.state").get().sidebar.open then
+        sidebar.on_layout_resized()
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("WinNew", {
+    group = group,
+    callback = function()
+      if require("seijaku.state").get().sidebar.open then
         sidebar.schedule_layout_rebalance()
       end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("TabLeave", {
+    group = group,
+    callback = function()
+      local current = require("seijaku.state").get().sidebar
+      if current.open and current.calendar_day_input ~= "" then
+        sidebar.cancel_calendar_day_input()
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("TabEnter", {
+    group = group,
+    callback = function()
+      local tab = vim.api.nvim_get_current_tabpage()
+      local current = require("seijaku.state").activate_tab(tab)
+      if current.open then
+        vim.schedule(function()
+          if vim.api.nvim_get_current_tabpage() == tab then
+            sidebar.reconcile_note_windows()
+            if require("seijaku.state").get().sidebar.open then
+              sidebar.refresh()
+              sidebar.schedule_layout_rebalance()
+            end
+          end
+        end)
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("TabClosed", {
+    group = group,
+    callback = function()
+      require("seijaku.state").prune_tabs()
     end,
   })
 
@@ -141,6 +196,7 @@ function M.setup()
         local state = require("seijaku.state").get()
         if state.sidebar.open then
           require("seijaku.sidebar").reconcile_note_windows()
+          require("seijaku.sidebar").schedule_layout_rebalance()
         end
       end)
     end,
@@ -151,7 +207,7 @@ function M.setup()
     callback = function(args)
       local sidebar_state = require("seijaku.state").get().sidebar
       if not sidebar_state.open
-          or (args.buf ~= sidebar_state.preview_buf and args.buf ~= sidebar_state.note_header_buf) then
+          or args.buf ~= sidebar_state.preview_buf then
         return
       end
       vim.schedule(function()

@@ -450,6 +450,13 @@ local function commit_note(opts, template_id, notebook_id, tags, title)
 		util.notify("notebook no longer exists: " .. tostring(notebook_id), vim.log.levels.ERROR)
 		return nil
 	end
+	local target_path, target_type = opts.target_path, opts.target_type
+	if not target_path and notebook_id then
+		local notebook = index.get_notebook(notebook_id)
+		if notebook and notebook.path then
+			target_path, target_type = notebook.path, "directory"
+		end
+	end
 	local normalized_tags, seen = {}, {}
 	for _, value in ipairs(tags or {}) do
 		local tag = vim.trim(tostring(value)):lower()
@@ -484,7 +491,8 @@ local function commit_note(opts, template_id, notebook_id, tags, title)
 		tags = normalized_tags,
 		pinned = false,
 	}
-	local ok, body = pcall(template_lines, note, opts)
+	local template_opts = vim.tbl_extend("force", {}, opts, { target_path = target_path })
+	local ok, body = pcall(template_lines, note, template_opts)
 	if not ok then
 		util.notify("template failed: " .. tostring(body), vim.log.levels.ERROR)
 		return nil
@@ -493,8 +501,8 @@ local function commit_note(opts, template_id, notebook_id, tags, title)
 	vim.list_extend(initial_lines, body)
 	util.write_file(abs_path, initial_lines)
 	index.add_note(note, { defer_save = true })
-	if opts.target_path then
-		local attached, attach_err = index.attach(note_id, opts.target_path, opts.target_type, { defer_save = true })
+	if target_path then
+		local attached, attach_err = index.attach(note_id, target_path, target_type, { defer_save = true })
 		if not attached then
 			util.notify("target association failed: " .. tostring(attach_err), vim.log.levels.WARN)
 		end
@@ -504,17 +512,18 @@ local function commit_note(opts, template_id, notebook_id, tags, title)
 		util.notify("note saved to disk but index update failed: " .. tostring(save_err), vim.log.levels.ERROR)
 		return nil
 	end
+	local sidebar_ok, sidebar = pcall(require, "seijaku.sidebar")
 	if opts.open ~= false then
-		local sidebar_ok, sidebar = pcall(require, "seijaku.sidebar")
-		local opened_in_sidebar = sidebar_ok and sidebar.open_preview(note_id, { force = true, focus = true, reopen = true })
+		local opened_in_sidebar = sidebar_ok and sidebar.show_created_note(note_id)
 		if not opened_in_sidebar then
 			M.open(note_id)
 		end
+	elseif sidebar_ok then
+		sidebar.refresh()
 	end
 	if opts.on_created then
 		opts.on_created(note)
 	end
-	refresh_sidebar()
 	return note
 end
 
